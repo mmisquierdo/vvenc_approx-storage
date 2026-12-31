@@ -7607,35 +7607,38 @@ bool InterSearch::searchBvIBC(const CodingUnit& cu, int xPos, int yPos, int widt
 #if TEMP_BUFFER_COPY
 CPelBuf InterSearch::xPreparePatternCopy( const CPelBuf& srcPattern, int cuX, int cuY, int poc, bool isBi )
 {
-  const int cuW = srcPattern.width;
-  const int cuH = srcPattern.height;
+  const int    cuW     = srcPattern.width;
+  const int    cuH     = srcPattern.height;
+  const size_t reqSize = static_cast<size_t>( cuW ) * static_cast<size_t>( cuH );
 
-  // Bi-pred uses a transient removeHighFreq buffer; copy separately so m_patternCache stays intact
+  // Bi-pred uses a transient removeHighFreq buffer; write into its own high-water-mark buffer so m_patternCache stays intact
   if( isBi )
   {
-    m_biPatternCopyBuf.resize( static_cast<size_t>( cuW ) * static_cast<size_t>( cuH ) );
+    m_biPatternCopyBuf.ensureCapacityRegistered( reqSize,
+                                                 ApproxInter::BufferId::ORIG_MOTION_ESTIMATION,
+                                                 ApproxInter::ConfigurationId::ORIG_MOTION_ESTIMATION );
     for( int y = 0; y < cuH; ++y )
     {
-      std::memcpy( m_biPatternCopyBuf.data() + static_cast<ptrdiff_t>( y ) * cuW,
-                   srcPattern.buf + static_cast<ptrdiff_t>( y ) * srcPattern.stride,
-                   static_cast<size_t>( cuW ) * sizeof( Pel ) );
+      xCopyApproxRow( m_biPatternCopyBuf.data.data() + static_cast<ptrdiff_t>( y ) * cuW,
+                      srcPattern.buf + static_cast<ptrdiff_t>( y ) * srcPattern.stride,
+                      cuW );
     }
     CPelBuf view = srcPattern;
-    view.buf     = m_biPatternCopyBuf.data();
+    view.buf     = m_biPatternCopyBuf.data.data();
     view.stride  = cuW;
     return view;
   }
 
   PatternCopyCache& cache = m_patternCache;
 
-  if( cache.valid && cache.poc == poc && cache.srcStride == srcPattern.stride )
+  if( cache.valid && cache.poc == poc && cache.srcStride == srcPattern.stride && cache.buf.approxActive )
   {
     const int cacheX1 = cache.x0 + cache.width;
     const int cacheY1 = cache.y0 + cache.height;
     const int reqX1   = cuX + cuW;
     const int reqY1   = cuY + cuH;
 
-    // 1. Full containment hit -> 0 copies
+    // 1. Full containment hit -> 0 copies; existing buffer stays registered with persisted write errors
     if( cuX >= cache.x0 && cuY >= cache.y0 && reqX1 <= cacheX1 && reqY1 <= cacheY1 )
     {
       const int  dx          = cuX - cache.x0;
@@ -7644,13 +7647,13 @@ CPelBuf InterSearch::xPreparePatternCopy( const CPelBuf& srcPattern, int cuX, in
       if( srcPattern.buf == expectedSrc )
       {
         CPelBuf view = srcPattern;
-        view.buf     = cache.buf.data() + static_cast<ptrdiff_t>( dy ) * cache.stride + dx;
+        view.buf     = cache.buf.data.data() + static_cast<ptrdiff_t>( dy ) * cache.stride + dx;
         view.stride  = cache.stride;
         return view;
       }
     }
 
-    // 2. Partial overlap hit -> reuse overlapping pixels from cache, copy only new pixels from srcPattern
+    // 2. Partial overlap hit -> pause injection while relocating overlap, then write only new strips with injection active
     const int ovX0 = std::max( cuX, cache.x0 );
     const int ovY0 = std::max( cuY, cache.y0 );
     const int ovX1 = std::min( reqX1, cacheX1 );
@@ -7663,36 +7666,60 @@ CPelBuf InterSearch::xPreparePatternCopy( const CPelBuf& srcPattern, int cuX, in
 
       if( srcAtOv == cacheAtOv )
       {
-        cache.scratchBuf.resize( static_cast<size_t>( cuW ) * static_cast<size_t>( cuH ) );
         const int leftW  = ovX0 - cuX;
         const int ovW    = ovX1 - ovX0;
+        const int ovH    = ovY1 - ovY0;
         const int rightW = reqX1 - ovX1;
 
+        {
+          ScopedDisableInjection pauseInjection;
+
+          // Stage overlapping pixels (with persisted write errors) into plain unregistered scratchBuf
+          cache.scratchBuf.resize( static_cast<size_t>( ovW ) * static_cast<size_t>( ovH ) );
+          for( int py = ovY0; py < ovY1; ++py )
+          {
+            Pel*       dstRow    = cache.scratchBuf.data() + static_cast<ptrdiff_t>( py - ovY0 ) * ovW;
+            const Pel* cachedRow = cache.buf.data.data() + static_cast<ptrdiff_t>( py - cache.y0 ) * cache.stride + ( ovX0 - cache.x0 );
+            std::memcpy( dstRow, cachedRow, static_cast<size_t>( ovW ) * sizeof( Pel ) );
+          }
+
+          // Grow & re-register cache.buf only if reqSize exceeds its high-water mark
+          cache.buf.ensureCapacityRegistered( reqSize,
+                                              ApproxInter::BufferId::ORIG_MOTION_ESTIMATION,
+                                              ApproxInter::ConfigurationId::ORIG_MOTION_ESTIMATION );
+
+          // Place overlapping pixels at their new coordinates without fault injection
+          for( int py = ovY0; py < ovY1; ++py )
+          {
+            Pel*       dstRow = cache.buf.data.data() + static_cast<ptrdiff_t>( py - cuY ) * cuW + leftW;
+            const Pel* ovRow  = cache.scratchBuf.data() + static_cast<ptrdiff_t>( py - ovY0 ) * ovW;
+            std::memcpy( dstRow, ovRow, static_cast<size_t>( ovW ) * sizeof( Pel ) );
+          }
+        }
+
+        // Write only newly exposed strips with fault injection active
         for( int py = cuY; py < reqY1; ++py )
         {
-          Pel*       dstRow = cache.scratchBuf.data() + static_cast<ptrdiff_t>( py - cuY ) * cuW;
+          Pel*       dstRow = cache.buf.data.data() + static_cast<ptrdiff_t>( py - cuY ) * cuW;
           const Pel* srcRow = srcPattern.buf + static_cast<ptrdiff_t>( py - cuY ) * srcPattern.stride;
 
           if( py < ovY0 || py >= ovY1 )
           {
-            std::memcpy( dstRow, srcRow, static_cast<size_t>( cuW ) * sizeof( Pel ) );
+            xCopyApproxRow( dstRow, srcRow, cuW );
           }
           else
           {
             if( leftW > 0 )
             {
-              std::memcpy( dstRow, srcRow, static_cast<size_t>( leftW ) * sizeof( Pel ) );
+              xCopyApproxRow( dstRow, srcRow, leftW );
             }
-            const Pel* cachedRow = cache.buf.data() + static_cast<ptrdiff_t>( py - cache.y0 ) * cache.stride + ( ovX0 - cache.x0 );
-            std::memcpy( dstRow + leftW, cachedRow, static_cast<size_t>( ovW ) * sizeof( Pel ) );
             if( rightW > 0 )
             {
-              std::memcpy( dstRow + leftW + ovW, srcRow + leftW + ovW, static_cast<size_t>( rightW ) * sizeof( Pel ) );
+              xCopyApproxRow( dstRow + leftW + ovW, srcRow + leftW + ovW, rightW );
             }
           }
         }
 
-        cache.buf.swap( cache.scratchBuf );
         cache.srcPtr = srcPattern.buf;
         cache.x0     = cuX;
         cache.y0     = cuY;
@@ -7701,20 +7728,22 @@ CPelBuf InterSearch::xPreparePatternCopy( const CPelBuf& srcPattern, int cuX, in
         cache.stride = cuW;
 
         CPelBuf view = srcPattern;
-        view.buf     = cache.buf.data();
+        view.buf     = cache.buf.data.data();
         view.stride  = cache.stride;
         return view;
       }
     }
   }
 
-  // 3. Full miss -> copy entire CU pattern
-  cache.buf.resize( static_cast<size_t>( cuW ) * static_cast<size_t>( cuH ) );
+  // 3. Full miss -> ensure high-water-mark capacity & registration, then write entire CU pattern under approximation
+  cache.buf.ensureCapacityRegistered( reqSize,
+                                      ApproxInter::BufferId::ORIG_MOTION_ESTIMATION,
+                                      ApproxInter::ConfigurationId::ORIG_MOTION_ESTIMATION );
   for( int y = 0; y < cuH; ++y )
   {
-    std::memcpy( cache.buf.data() + static_cast<ptrdiff_t>( y ) * cuW,
-                 srcPattern.buf + static_cast<ptrdiff_t>( y ) * srcPattern.stride,
-                 static_cast<size_t>( cuW ) * sizeof( Pel ) );
+    xCopyApproxRow( cache.buf.data.data() + static_cast<ptrdiff_t>( y ) * cuW,
+                    srcPattern.buf + static_cast<ptrdiff_t>( y ) * srcPattern.stride,
+                    cuW );
   }
 
   cache.valid     = true;
@@ -7728,7 +7757,7 @@ CPelBuf InterSearch::xPreparePatternCopy( const CPelBuf& srcPattern, int cuX, in
   cache.stride    = cuW;
 
   CPelBuf view = srcPattern;
-  view.buf     = cache.buf.data();
+  view.buf     = cache.buf.data.data();
   view.stride  = cache.stride;
   return view;
 }
@@ -7744,12 +7773,13 @@ void InterSearch::xPrepareRefSearchArea( const Picture*     refPic,
                                          const Pel*&        outRefY,
                                          ptrdiff_t&         outStride )
 {
-  const int reqX0 = cuX + sr.left;
-  const int reqY0 = cuY + sr.top;
-  const int reqX1 = cuX + sr.right + cuW;  // exclusive
-  const int reqY1 = cuY + sr.bottom + cuH; // exclusive
-  const int reqW  = reqX1 - reqX0;
-  const int reqH  = reqY1 - reqY0;
+  const int    reqX0   = cuX + sr.left;
+  const int    reqY0   = cuY + sr.top;
+  const int    reqX1   = cuX + sr.right + cuW;  // exclusive
+  const int    reqY1   = cuY + sr.bottom + cuH; // exclusive
+  const int    reqW    = reqX1 - reqX0;
+  const int    reqH    = reqY1 - reqY0;
+  const size_t reqSize = static_cast<size_t>( reqW ) * static_cast<size_t>( reqH );
 
   const Pel* srcOrigin = refCuBuf.buf - static_cast<ptrdiff_t>( cuY ) * refCuBuf.stride - cuX;
 
@@ -7759,18 +7789,18 @@ void InterSearch::xPrepareRefSearchArea( const Picture*     refPic,
                   && entry.poc       == refPic->poc
                   && entry.srcOrigin == srcOrigin
                   && entry.srcStride == refCuBuf.stride
-                  && !entry.buf.empty();
+                  && entry.buf.approxActive;
 
-  // 1. Full containment hit -> 0 copies
+  // 1. Full containment hit -> 0 copies; existing buffer stays registered with persisted write errors
   if( valid && reqX0 >= entry.x0 && reqY0 >= entry.y0 && reqX1 <= entry.x1 && reqY1 <= entry.y1 )
   {
     const ptrdiff_t originOff = static_cast<ptrdiff_t>( cuY - entry.y0 ) * entry.stride + static_cast<ptrdiff_t>( cuX - entry.x0 );
-    outRefY   = xOffsetPelPtr( entry.buf.data(), originOff );
+    outRefY   = xOffsetPelPtr( entry.buf.data.data(), originOff );
     outStride = entry.stride;
     return;
   }
 
-  // 2. Partial overlap hit -> preserve overlap from entry.buf, copy only newly uncovered borders from refPic
+  // 2. Partial overlap hit -> pause injection while relocating overlap, then write only new borders with injection active
   if( valid )
   {
     const int ovX0 = std::max( reqX0, entry.x0 );
@@ -7780,36 +7810,60 @@ void InterSearch::xPrepareRefSearchArea( const Picture*     refPic,
 
     if( ovX0 < ovX1 && ovY0 < ovY1 )
     {
-      entry.scratchBuf.resize( static_cast<size_t>( reqW ) * static_cast<size_t>( reqH ) );
       const int leftW  = ovX0 - reqX0;
       const int ovW    = ovX1 - ovX0;
+      const int ovH    = ovY1 - ovY0;
       const int rightW = reqX1 - ovX1;
 
+      {
+        ScopedDisableInjection pauseInjection;
+
+        // Stage overlapping pixels (with persisted write errors) into plain unregistered scratchBuf
+        entry.scratchBuf.resize( static_cast<size_t>( ovW ) * static_cast<size_t>( ovH ) );
+        for( int py = ovY0; py < ovY1; ++py )
+        {
+          Pel*       dstRow    = entry.scratchBuf.data() + static_cast<ptrdiff_t>( py - ovY0 ) * ovW;
+          const Pel* cachedRow = entry.buf.data.data() + static_cast<ptrdiff_t>( py - entry.y0 ) * entry.stride + ( ovX0 - entry.x0 );
+          std::memcpy( dstRow, cachedRow, static_cast<size_t>( ovW ) * sizeof( Pel ) );
+        }
+
+        // Grow & re-register entry.buf only if reqSize exceeds its high-water mark
+        entry.buf.ensureCapacityRegistered( reqSize,
+                                            ApproxInter::BufferId::RECO_MOTION_ESTIMATION,
+                                            ApproxInter::ConfigurationId::RECO_MOTION_ESTIMATION );
+
+        // Place overlapping pixels at their new coordinates without fault injection
+        for( int py = ovY0; py < ovY1; ++py )
+        {
+          Pel*       dstRow = entry.buf.data.data() + static_cast<ptrdiff_t>( py - reqY0 ) * reqW + leftW;
+          const Pel* ovRow  = entry.scratchBuf.data() + static_cast<ptrdiff_t>( py - ovY0 ) * ovW;
+          std::memcpy( dstRow, ovRow, static_cast<size_t>( ovW ) * sizeof( Pel ) );
+        }
+      }
+
+      // Write only newly exposed borders with fault injection active
       for( int py = reqY0; py < reqY1; ++py )
       {
-        Pel*       dstRow = entry.scratchBuf.data() + static_cast<ptrdiff_t>( py - reqY0 ) * reqW;
+        Pel*       dstRow = entry.buf.data.data() + static_cast<ptrdiff_t>( py - reqY0 ) * reqW;
         const Pel* srcRow = refCuBuf.buf + static_cast<ptrdiff_t>( py - cuY ) * refCuBuf.stride + static_cast<ptrdiff_t>( reqX0 - cuX );
 
         if( py < ovY0 || py >= ovY1 )
         {
-          std::memcpy( dstRow, srcRow, static_cast<size_t>( reqW ) * sizeof( Pel ) );
+          xCopyApproxRow( dstRow, srcRow, reqW );
         }
         else
         {
           if( leftW > 0 )
           {
-            std::memcpy( dstRow, srcRow, static_cast<size_t>( leftW ) * sizeof( Pel ) );
+            xCopyApproxRow( dstRow, srcRow, leftW );
           }
-          const Pel* cachedRow = entry.buf.data() + static_cast<ptrdiff_t>( py - entry.y0 ) * entry.stride + ( ovX0 - entry.x0 );
-          std::memcpy( dstRow + leftW, cachedRow, static_cast<size_t>( ovW ) * sizeof( Pel ) );
           if( rightW > 0 )
           {
-            std::memcpy( dstRow + leftW + ovW, srcRow + leftW + ovW, static_cast<size_t>( rightW ) * sizeof( Pel ) );
+            xCopyApproxRow( dstRow + leftW + ovW, srcRow + leftW + ovW, rightW );
           }
         }
       }
 
-      entry.buf.swap( entry.scratchBuf );
       entry.x0     = reqX0;
       entry.y0     = reqY0;
       entry.x1     = reqX1;
@@ -7817,18 +7871,20 @@ void InterSearch::xPrepareRefSearchArea( const Picture*     refPic,
       entry.stride = reqW;
 
       const ptrdiff_t originOff = static_cast<ptrdiff_t>( cuY - entry.y0 ) * entry.stride + static_cast<ptrdiff_t>( cuX - entry.x0 );
-      outRefY   = xOffsetPelPtr( entry.buf.data(), originOff );
+      outRefY   = xOffsetPelPtr( entry.buf.data.data(), originOff );
       outStride = entry.stride;
       return;
     }
   }
 
-  // 3. Full miss -> copy entire search area from refPic
-  entry.buf.resize( static_cast<size_t>( reqW ) * static_cast<size_t>( reqH ) );
+  // 3. Full miss -> ensure high-water-mark capacity & registration, then write entire search area under approximation
+  entry.buf.ensureCapacityRegistered( reqSize,
+                                      ApproxInter::BufferId::RECO_MOTION_ESTIMATION,
+                                      ApproxInter::ConfigurationId::RECO_MOTION_ESTIMATION );
   for( int y = 0; y < reqH; ++y )
   {
     const Pel* srcRow = refCuBuf.buf + static_cast<ptrdiff_t>( reqY0 + y - cuY ) * refCuBuf.stride + static_cast<ptrdiff_t>( reqX0 - cuX );
-    std::memcpy( entry.buf.data() + static_cast<ptrdiff_t>( y ) * reqW, srcRow, static_cast<size_t>( reqW ) * sizeof( Pel ) );
+    xCopyApproxRow( entry.buf.data.data() + static_cast<ptrdiff_t>( y ) * reqW, srcRow, reqW );
   }
 
   entry.refPic    = refPic;
@@ -7842,7 +7898,7 @@ void InterSearch::xPrepareRefSearchArea( const Picture*     refPic,
   entry.stride    = reqW;
 
   const ptrdiff_t originOff = static_cast<ptrdiff_t>( cuY - entry.y0 ) * entry.stride + static_cast<ptrdiff_t>( cuX - entry.x0 );
-  outRefY   = xOffsetPelPtr( entry.buf.data(), originOff );
+  outRefY   = xOffsetPelPtr( entry.buf.data.data(), originOff );
   outStride = entry.stride;
 }
 
@@ -7863,7 +7919,7 @@ void InterSearch::xPrepareRefCandidateBlock( const Picture* refPic,
   const int reqX1 = reqX0 + cuW;
   const int reqY1 = reqY0 + cuH;
 
-  // Check if this candidate block is already covered by m_refAreaCache (0 copies)
+  // Check if this candidate block is already covered by m_refAreaCache (0 copies, uses persisted approx buffer)
   if( allowCache )
   {
     auto it = m_refAreaCache.find( refPic );
@@ -7872,26 +7928,28 @@ void InterSearch::xPrepareRefCandidateBlock( const Picture* refPic,
       const RefAreaCacheEntry& entry     = it->second;
       const Pel*               srcOrigin = refCuBuf.buf - static_cast<ptrdiff_t>( cuY ) * refCuBuf.stride - cuX;
       if( entry.refPic == refPic && entry.poc == refPic->poc && entry.srcOrigin == srcOrigin && entry.srcStride == refCuBuf.stride &&
-          !entry.buf.empty() && reqX0 >= entry.x0 && reqY0 >= entry.y0 && reqX1 <= entry.x1 && reqY1 <= entry.y1 )
+          entry.buf.approxActive && reqX0 >= entry.x0 && reqY0 >= entry.y0 && reqX1 <= entry.x1 && reqY1 <= entry.y1 )
       {
         const ptrdiff_t originOff = static_cast<ptrdiff_t>( cuY - entry.y0 ) * entry.stride + static_cast<ptrdiff_t>( cuX - entry.x0 );
-        outRefY   = xOffsetPelPtr( entry.buf.data(), originOff );
+        outRefY   = xOffsetPelPtr( entry.buf.data.data(), originOff );
         outStride = entry.stride;
         return;
       }
     }
   }
 
-  // Otherwise copy just this cuW x cuH candidate block without disturbing m_refAreaCache
-  m_mvpCandCopyBuf.resize( static_cast<size_t>( cuW ) * static_cast<size_t>( cuH ) );
+  // Otherwise write just this cuW x cuH candidate block into the persistent high-water-mark candidate buffer
+  m_mvpCandCopyBuf.ensureCapacityRegistered( static_cast<size_t>( cuW ) * static_cast<size_t>( cuH ),
+                                             ApproxInter::BufferId::RECO_MOTION_ESTIMATION,
+                                             ApproxInter::ConfigurationId::RECO_MOTION_ESTIMATION );
   for( int y = 0; y < cuH; ++y )
   {
     const Pel* srcRow = refCuBuf.buf + static_cast<ptrdiff_t>( mvY + y ) * refCuBuf.stride + mvX;
-    std::memcpy( m_mvpCandCopyBuf.data() + static_cast<ptrdiff_t>( y ) * cuW, srcRow, static_cast<size_t>( cuW ) * sizeof( Pel ) );
+    xCopyApproxRow( m_mvpCandCopyBuf.data.data() + static_cast<ptrdiff_t>( y ) * cuW, srcRow, cuW );
   }
 
   const ptrdiff_t originOff = -static_cast<ptrdiff_t>( mvY ) * cuW - static_cast<ptrdiff_t>( mvX );
-  outRefY   = xOffsetPelPtr( m_mvpCandCopyBuf.data(), originOff );
+  outRefY   = xOffsetPelPtr( m_mvpCandCopyBuf.data.data(), originOff );
   outStride = cuW;
 }
 #endif

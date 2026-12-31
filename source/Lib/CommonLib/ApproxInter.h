@@ -623,6 +623,12 @@
         };
 
 
+        #if TEMP_BUFFER_COPY
+          constexpr int64_t ORIG_MOTION_ESTIMATION = 1;
+          constexpr int64_t RECO_MOTION_ESTIMATION = 2;
+        #endif
+
+
         /*constexpr int64_t RECO_MOTION_ESTIMATION           = 0;
         constexpr int64_t RECO_AFFINE_MOTION_ESTIMATION       = 1;
         constexpr int64_t ORIG_MOTION_ESTIMATION           = 2;
@@ -1067,6 +1073,11 @@
           IncOffsetApproxCfg(SAD16XN_Curr, 6),          //{ Take::DF_SAD16XN64,        "SAD16XN64"},
           IncOffsetApproxCfg(SAD16XN_Curr, 7)           //{ Take::DF_SAD16XN128,       "SAD16XN128"},
         };
+
+        #if TEMP_BUFFER_COPY
+          constexpr int64_t ORIG_MOTION_ESTIMATION = 1;
+          constexpr int64_t RECO_MOTION_ESTIMATION = 2;
+        #endif
 
         /*constexpr int64_t RECO_MOTION_ESTIMATION           = NO_TRACKING;
         constexpr int64_t RECO_AFFINE_MOTION_ESTIMATION       = NO_TRACKING;

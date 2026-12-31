@@ -630,15 +630,101 @@ private:
 #include <cstdint>
 #include <cstring>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 private:
+  struct ScopedDisableInjection
+  {
+    ScopedDisableInjection()  { ApproxSS::disable_global_injection(); }
+    ~ScopedDisableInjection() { ApproxSS::enable_global_injection(); }
+
+    ScopedDisableInjection( const ScopedDisableInjection& ) = delete;
+    ScopedDisableInjection& operator=( const ScopedDisableInjection& ) = delete;
+  };
+
+  struct ApproxPelBuffer
+  {
+    std::vector<Pel> data;
+    bool             approxActive = false;
+    void*            approxBegin  = nullptr;
+    const void*      approxEnd    = nullptr;
+
+    ApproxPelBuffer() = default;
+    ApproxPelBuffer( const ApproxPelBuffer& ) = delete;
+    ApproxPelBuffer& operator=( const ApproxPelBuffer& ) = delete;
+
+    ApproxPelBuffer( ApproxPelBuffer&& other ) noexcept
+      : data( std::move( other.data ) )
+      , approxActive( other.approxActive )
+      , approxBegin( other.approxBegin )
+      , approxEnd( other.approxEnd )
+    {
+      other.approxActive = false;
+      other.approxBegin  = nullptr;
+      other.approxEnd    = nullptr;
+    }
+
+    ApproxPelBuffer& operator=( ApproxPelBuffer&& other ) noexcept
+    {
+      if( this != &other )
+      {
+        unregister();
+        data               = std::move( other.data );
+        approxActive       = other.approxActive;
+        approxBegin        = other.approxBegin;
+        approxEnd          = other.approxEnd;
+        other.approxActive = false;
+        other.approxBegin  = nullptr;
+        other.approxEnd    = nullptr;
+      }
+      return *this;
+    }
+
+    ~ApproxPelBuffer()
+    {
+      unregister();
+    }
+
+    void ensureCapacityRegistered( size_t count, int64_t bufferId, int64_t configurationId )
+    {
+      if( count == 0 )
+      {
+        return;
+      }
+      if( approxActive && count <= data.size() )
+      {
+        return;
+      }
+      unregister();
+      if( count > data.size() )
+      {
+        data.resize( count );
+      }
+      approxBegin = static_cast<void*>( data.data() );
+      approxEnd   = static_cast<const void*>( data.data() + data.size() );
+      ApproxSS::add_approx( approxBegin, approxEnd, bufferId, configurationId, sizeof( Pel ) );
+      approxActive = true;
+    }
+
+    void unregister( bool giveAwayRecords = true )
+    {
+      if( approxActive )
+      {
+        ApproxSS::remove_approx( approxBegin, approxEnd, giveAwayRecords );
+        approxActive = false;
+        approxBegin  = nullptr;
+        approxEnd    = nullptr;
+      }
+    }
+  };
+
   struct ScopedTZSearchBuffers
   {
     TZSearchStruct& s;
-    const CPelBuf*  origPatternKey;
-    const Pel*      origRefY;
-    decltype( TZSearchStruct::iRefStride ) origRefStride;
+    decltype( TZSearchStruct::pcPatternKey ) origPatternKey;
+    decltype( TZSearchStruct::piRefY )       origRefY;
+    decltype( TZSearchStruct::iRefStride )   origRefStride;
 
     explicit ScopedTZSearchBuffers( TZSearchStruct& st )
       : s( st )
@@ -666,8 +752,8 @@ private:
     int              width     = 0;
     int              height    = 0;
     ptrdiff_t        stride    = 0;
-    std::vector<Pel> buf;
-    std::vector<Pel> scratchBuf;
+    ApproxPelBuffer  buf;
+    std::vector<Pel> scratchBuf; // unregistered staging buffer for overlap relocation
   };
 
   struct RefAreaCacheEntry
@@ -681,14 +767,14 @@ private:
     int              x1        = 0; // exclusive
     int              y1        = 0; // exclusive
     ptrdiff_t        stride    = 0;
-    std::vector<Pel> buf;
-    std::vector<Pel> scratchBuf;
+    ApproxPelBuffer  buf;
+    std::vector<Pel> scratchBuf; // unregistered staging buffer for overlap relocation
   };
 
-  PatternCopyCache                                     m_patternCache;
-  std::vector<Pel>                                     m_biPatternCopyBuf;
+  PatternCopyCache                                      m_patternCache;
+  ApproxPelBuffer                                       m_biPatternCopyBuf;
   std::unordered_map<const Picture*, RefAreaCacheEntry> m_refAreaCache;
-  std::vector<Pel>                                     m_mvpCandCopyBuf;
+  ApproxPelBuffer                                       m_mvpCandCopyBuf;
 
   static inline const Pel* xOffsetPelPtr( const Pel* base, ptrdiff_t elemOffset )
   {
@@ -696,6 +782,14 @@ private:
       reinterpret_cast<uintptr_t>( base ) +
       static_cast<uintptr_t>( elemOffset * static_cast<ptrdiff_t>( sizeof( Pel ) ) )
     );
+  }
+
+  static inline void xCopyApproxRow( Pel* dst, const Pel* src, int count )
+  {
+    std::memcpy( dst, src, static_cast<size_t>( count ) * sizeof( Pel ) );
+    // If ApproxSS skips libc memcpy, replace the line above with:
+    // volatile Pel* vdst = dst;
+    // for( int i = 0; i < count; ++i ) { vdst[i] = src[i]; }
   }
 
   CPelBuf xPreparePatternCopy( const CPelBuf& srcPattern, int cuX, int cuY, int poc, bool isBi );
