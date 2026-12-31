@@ -2275,7 +2275,30 @@ void InterSearch::xMotionEstimation(CodingUnit& cu, CPelUnitBuf& origBuf, RefPic
     ApproxSS::start_level(ApproxInter::LevelId::xPatternSearch);
 
     xSetSearchRange( cu, bestInitMv, iSrchRng, cStruct.searchRange );
+    #if TEMP_BUFFER_COPY
+    {
+      ScopedTZSearchBuffers scopedBufs( cStruct );
+
+      const int  cuX           = cu.Y().x;
+      const int  cuY           = cu.Y().y;
+      const int  cuW           = cu.Y().width;
+      const int  cuH           = cu.Y().height;
+      const bool allowRefCache = ( refPic->poc != cu.slice->poc );
+
+      CPelBuf copiedPattern = xPreparePatternCopy( *cStruct.pcPatternKey, cuX, cuY, cu.slice->poc, bBi );
+      cStruct.pcPatternKey  = &copiedPattern;
+
+      const Pel* searchRefY   = nullptr;
+      ptrdiff_t  searchStride = 0;
+      xPrepareRefSearchArea( refPic, buf, cuX, cuY, cuW, cuH, cStruct.searchRange, allowRefCache, searchRefY, searchStride );
+      cStruct.piRefY     = searchRefY;
+      cStruct.iRefStride = static_cast<decltype( cStruct.iRefStride )>( searchStride );
+
+      xPatternSearch ( cStruct, rcMv, ruiCost);
+    }
+    #else
     xPatternSearch ( cStruct, rcMv, ruiCost);
+    #endif
 
     ApproxSS::end_level();
 
@@ -2691,13 +2714,43 @@ void InterSearch::xTZSearch( const CodingUnit& cu,
   rcMv.changePrecision(MV_PRECISION_INTERNAL, MV_PRECISION_QUARTER);
   rcMv.divideByPowerOf2(2);
 
+#if TEMP_BUFFER_COPY
+  // Save and automatically restore cStruct buffers on any return path
+  ScopedTZSearchBuffers scopedBufs( cStruct );
+
+  const int      cuX           = cu.Y().x;
+  const int      cuY           = cu.Y().y;
+  const int      cuW           = cu.Y().width;
+  const int      cuH           = cu.Y().height;
+  const Picture* refPic        = cu.slice->getRefPic( refPicList, iRefIdxPred );
+  const CPelBuf  refCuBuf      = refPic->getRecoBuf( cu.blocks[COMP_Y] );
+  const bool     allowRefCache = ( refPic->poc != cu.slice->poc );
+
+  CPelBuf copiedPattern = xPreparePatternCopy( *cStruct.pcPatternKey, cuX, cuY, cu.slice->poc, false );
+  cStruct.pcPatternKey  = &copiedPattern;
+
+  auto bindCandidateRef = [&]( int mvX, int mvY )
+  {
+    const Pel* candRefY   = nullptr;
+    ptrdiff_t  candStride = 0;
+    xPrepareRefCandidateBlock( refPic, refCuBuf, cuX, cuY, cuW, cuH, mvX, mvY, allowRefCache, candRefY, candStride );
+    cStruct.piRefY     = candRefY;
+    cStruct.iRefStride = static_cast<decltype( cStruct.iRefStride )>( candStride );
+    m_pcRdCost->setDistParam( m_cDistParam, *cStruct.pcPatternKey, cStruct.piRefY, cStruct.iRefStride, m_lumaClpRng.bd, COMP_Y, cStruct.subShiftMode );
+    m_cDistParam.maximumDistortionForEarlyExit = cStruct.uiBestSad;
+  };
+#else
   //
   m_cDistParam.maximumDistortionForEarlyExit = cStruct.uiBestSad;
   m_pcRdCost->setDistParam( m_cDistParam, *cStruct.pcPatternKey, cStruct.piRefY, cStruct.iRefStride, m_lumaClpRng.bd, COMP_Y, cStruct.subShiftMode );
+#endif
 
   ApproxSS::start_level(ApproxInter::LevelId::xTZSearch_MVP);
 
   // set rcMv (Median predictor) as start point and as best point
+#if TEMP_BUFFER_COPY
+  bindCandidateRef( rcMv.hor, rcMv.ver );
+#endif
   xTZSearchHelp( cStruct, rcMv.hor, rcMv.ver, 0, 0 );
 
   // test whether zero Mv is better start point than Median predictor
@@ -2706,6 +2759,9 @@ void InterSearch::xTZSearch( const CodingUnit& cu,
     if( ( rcMv.hor != 0 || rcMv.ver != 0 ) && ( 0 != cStruct.iBestX || 0 != cStruct.iBestY ) )
     {
       // only test 0-vector if not obviously previously tested.
+#if TEMP_BUFFER_COPY
+      bindCandidateRef( 0, 0 );
+#endif
       xTZSearchHelp( cStruct, 0, 0, 0, 0 );
     }
   }
@@ -2719,6 +2775,10 @@ void InterSearch::xTZSearch( const CodingUnit& cu,
 
     xClipMvSearch(cTmpMv, cu.lumaPos(), cu.lumaSize(), *cu.cs->pcv, m_pcEncCfg->m_ifpLines);
     cTmpMv.changePrecision(MV_PRECISION_INTERNAL, MV_PRECISION_INT);
+
+#if TEMP_BUFFER_COPY
+    bindCandidateRef( cTmpMv.hor, cTmpMv.ver );
+#endif
     m_cDistParam.cur.buf = cStruct.piRefY + (cTmpMv.ver * cStruct.iRefStride) + cTmpMv.hor;
 
     Distortion uiSad = m_cDistParam.distFunc(m_cDistParam);
@@ -2738,6 +2798,39 @@ void InterSearch::xTZSearch( const CodingUnit& cu,
     currBestMv <<= MV_FRACTIONAL_BITS_INTERNAL;
     xSetSearchRange(cu, currBestMv, m_iSearchRange >> (bFastSettings ? 1 : 0), sr );
   }
+
+#if TEMP_BUFFER_COPY
+  // Copy (or reuse cached) reference search area covering everything xTZSearch will access
+  {
+    SearchRange copySr = sr;
+
+    if ( bNewZeroNeighbourhoodTest && bTestZeroVectorStart )
+    {
+      SearchRange zeroSr;
+      xSetSearchRange( cu, Mv( 0, 0 ), iSearchRange >> 1, zeroSr );
+      copySr.left   = std::min( copySr.left,   zeroSr.left );
+      copySr.right  = std::max( copySr.right,  zeroSr.right );
+      copySr.top    = std::min( copySr.top,    zeroSr.top );
+      copySr.bottom = std::max( copySr.bottom, zeroSr.bottom );
+    }
+
+    if ( bUseAdaptiveRaster )
+    {
+      copySr.left   = std::min( copySr.left,   sr.left   / 2 );
+      copySr.right  = std::max( copySr.right,  sr.right  / 2 );
+      copySr.top    = std::min( copySr.top,    sr.top    / 2 );
+      copySr.bottom = std::max( copySr.bottom, sr.bottom / 2 );
+    }
+
+    const Pel* searchRefY   = nullptr;
+    ptrdiff_t  searchStride = 0;
+    xPrepareRefSearchArea( refPic, refCuBuf, cuX, cuY, cuW, cuH, copySr, allowRefCache, searchRefY, searchStride );
+    cStruct.piRefY     = searchRefY;
+    cStruct.iRefStride = static_cast<decltype( cStruct.iRefStride )>( searchStride );
+    m_pcRdCost->setDistParam( m_cDistParam, *cStruct.pcPatternKey, cStruct.piRefY, cStruct.iRefStride, m_lumaClpRng.bd, COMP_Y, cStruct.subShiftMode );
+    m_cDistParam.maximumDistortionForEarlyExit = cStruct.uiBestSad;
+  }
+#endif
 
   // starting point after initial examination
   int  iDist = 0;
@@ -2958,7 +3051,7 @@ void InterSearch::xTZSearch( const CodingUnit& cu,
   rcMv.set( cStruct.iBestX, cStruct.iBestY );
   ruiSAD = cStruct.uiBestSad - m_pcRdCost->getCostOfVectorWithPredictor( cStruct.iBestX, cStruct.iBestY, cStruct.imvShift );
 
-   ApproxSS::end_level();
+  ApproxSS::end_level();
 }
 
 void InterSearch::xPatternSearchIntRefine(CodingUnit& cu, TZSearchStruct&  cStruct, Mv& rcMv, Mv& rcMvPred, int& riMVPIdx, uint32_t& ruiBits, Distortion& ruiCost, const AMVPInfo& amvpInfo, double fWeight)
@@ -7509,6 +7602,299 @@ bool InterSearch::searchBvIBC(const CodingUnit& cu, int xPos, int yPos, int widt
   #endif
 #endif
 //</Matheus>
+
+
+#if TEMP_BUFFER_COPY
+CPelBuf InterSearch::xPreparePatternCopy( const CPelBuf& srcPattern, int cuX, int cuY, int poc, bool isBi )
+{
+  const int cuW = srcPattern.width;
+  const int cuH = srcPattern.height;
+
+  // Bi-pred uses a transient removeHighFreq buffer; copy separately so m_patternCache stays intact
+  if( isBi )
+  {
+    m_biPatternCopyBuf.resize( static_cast<size_t>( cuW ) * static_cast<size_t>( cuH ) );
+    for( int y = 0; y < cuH; ++y )
+    {
+      std::memcpy( m_biPatternCopyBuf.data() + static_cast<ptrdiff_t>( y ) * cuW,
+                   srcPattern.buf + static_cast<ptrdiff_t>( y ) * srcPattern.stride,
+                   static_cast<size_t>( cuW ) * sizeof( Pel ) );
+    }
+    CPelBuf view = srcPattern;
+    view.buf     = m_biPatternCopyBuf.data();
+    view.stride  = cuW;
+    return view;
+  }
+
+  PatternCopyCache& cache = m_patternCache;
+
+  if( cache.valid && cache.poc == poc && cache.srcStride == srcPattern.stride )
+  {
+    const int cacheX1 = cache.x0 + cache.width;
+    const int cacheY1 = cache.y0 + cache.height;
+    const int reqX1   = cuX + cuW;
+    const int reqY1   = cuY + cuH;
+
+    // 1. Full containment hit -> 0 copies
+    if( cuX >= cache.x0 && cuY >= cache.y0 && reqX1 <= cacheX1 && reqY1 <= cacheY1 )
+    {
+      const int  dx          = cuX - cache.x0;
+      const int  dy          = cuY - cache.y0;
+      const Pel* expectedSrc = cache.srcPtr + static_cast<ptrdiff_t>( dy ) * cache.srcStride + dx;
+      if( srcPattern.buf == expectedSrc )
+      {
+        CPelBuf view = srcPattern;
+        view.buf     = cache.buf.data() + static_cast<ptrdiff_t>( dy ) * cache.stride + dx;
+        view.stride  = cache.stride;
+        return view;
+      }
+    }
+
+    // 2. Partial overlap hit -> reuse overlapping pixels from cache, copy only new pixels from srcPattern
+    const int ovX0 = std::max( cuX, cache.x0 );
+    const int ovY0 = std::max( cuY, cache.y0 );
+    const int ovX1 = std::min( reqX1, cacheX1 );
+    const int ovY1 = std::min( reqY1, cacheY1 );
+
+    if( ovX0 < ovX1 && ovY0 < ovY1 )
+    {
+      const Pel* srcAtOv   = srcPattern.buf + static_cast<ptrdiff_t>( ovY0 - cuY ) * srcPattern.stride + ( ovX0 - cuX );
+      const Pel* cacheAtOv = cache.srcPtr   + static_cast<ptrdiff_t>( ovY0 - cache.y0 ) * cache.srcStride + ( ovX0 - cache.x0 );
+
+      if( srcAtOv == cacheAtOv )
+      {
+        cache.scratchBuf.resize( static_cast<size_t>( cuW ) * static_cast<size_t>( cuH ) );
+        const int leftW  = ovX0 - cuX;
+        const int ovW    = ovX1 - ovX0;
+        const int rightW = reqX1 - ovX1;
+
+        for( int py = cuY; py < reqY1; ++py )
+        {
+          Pel*       dstRow = cache.scratchBuf.data() + static_cast<ptrdiff_t>( py - cuY ) * cuW;
+          const Pel* srcRow = srcPattern.buf + static_cast<ptrdiff_t>( py - cuY ) * srcPattern.stride;
+
+          if( py < ovY0 || py >= ovY1 )
+          {
+            std::memcpy( dstRow, srcRow, static_cast<size_t>( cuW ) * sizeof( Pel ) );
+          }
+          else
+          {
+            if( leftW > 0 )
+            {
+              std::memcpy( dstRow, srcRow, static_cast<size_t>( leftW ) * sizeof( Pel ) );
+            }
+            const Pel* cachedRow = cache.buf.data() + static_cast<ptrdiff_t>( py - cache.y0 ) * cache.stride + ( ovX0 - cache.x0 );
+            std::memcpy( dstRow + leftW, cachedRow, static_cast<size_t>( ovW ) * sizeof( Pel ) );
+            if( rightW > 0 )
+            {
+              std::memcpy( dstRow + leftW + ovW, srcRow + leftW + ovW, static_cast<size_t>( rightW ) * sizeof( Pel ) );
+            }
+          }
+        }
+
+        cache.buf.swap( cache.scratchBuf );
+        cache.srcPtr = srcPattern.buf;
+        cache.x0     = cuX;
+        cache.y0     = cuY;
+        cache.width  = cuW;
+        cache.height = cuH;
+        cache.stride = cuW;
+
+        CPelBuf view = srcPattern;
+        view.buf     = cache.buf.data();
+        view.stride  = cache.stride;
+        return view;
+      }
+    }
+  }
+
+  // 3. Full miss -> copy entire CU pattern
+  cache.buf.resize( static_cast<size_t>( cuW ) * static_cast<size_t>( cuH ) );
+  for( int y = 0; y < cuH; ++y )
+  {
+    std::memcpy( cache.buf.data() + static_cast<ptrdiff_t>( y ) * cuW,
+                 srcPattern.buf + static_cast<ptrdiff_t>( y ) * srcPattern.stride,
+                 static_cast<size_t>( cuW ) * sizeof( Pel ) );
+  }
+
+  cache.valid     = true;
+  cache.poc       = poc;
+  cache.srcPtr    = srcPattern.buf;
+  cache.srcStride = srcPattern.stride;
+  cache.x0        = cuX;
+  cache.y0        = cuY;
+  cache.width     = cuW;
+  cache.height    = cuH;
+  cache.stride    = cuW;
+
+  CPelBuf view = srcPattern;
+  view.buf     = cache.buf.data();
+  view.stride  = cache.stride;
+  return view;
+}
+
+void InterSearch::xPrepareRefSearchArea( const Picture*     refPic,
+                                         const CPelBuf&     refCuBuf,
+                                         int                cuX,
+                                         int                cuY,
+                                         int                cuW,
+                                         int                cuH,
+                                         const SearchRange& sr,
+                                         bool               allowCache,
+                                         const Pel*&        outRefY,
+                                         ptrdiff_t&         outStride )
+{
+  const int reqX0 = cuX + sr.left;
+  const int reqY0 = cuY + sr.top;
+  const int reqX1 = cuX + sr.right + cuW;  // exclusive
+  const int reqY1 = cuY + sr.bottom + cuH; // exclusive
+  const int reqW  = reqX1 - reqX0;
+  const int reqH  = reqY1 - reqY0;
+
+  const Pel* srcOrigin = refCuBuf.buf - static_cast<ptrdiff_t>( cuY ) * refCuBuf.stride - cuX;
+
+  RefAreaCacheEntry& entry = m_refAreaCache[refPic];
+  const bool valid = allowCache
+                  && entry.refPic    == refPic
+                  && entry.poc       == refPic->poc
+                  && entry.srcOrigin == srcOrigin
+                  && entry.srcStride == refCuBuf.stride
+                  && !entry.buf.empty();
+
+  // 1. Full containment hit -> 0 copies
+  if( valid && reqX0 >= entry.x0 && reqY0 >= entry.y0 && reqX1 <= entry.x1 && reqY1 <= entry.y1 )
+  {
+    const ptrdiff_t originOff = static_cast<ptrdiff_t>( cuY - entry.y0 ) * entry.stride + static_cast<ptrdiff_t>( cuX - entry.x0 );
+    outRefY   = xOffsetPelPtr( entry.buf.data(), originOff );
+    outStride = entry.stride;
+    return;
+  }
+
+  // 2. Partial overlap hit -> preserve overlap from entry.buf, copy only newly uncovered borders from refPic
+  if( valid )
+  {
+    const int ovX0 = std::max( reqX0, entry.x0 );
+    const int ovY0 = std::max( reqY0, entry.y0 );
+    const int ovX1 = std::min( reqX1, entry.x1 );
+    const int ovY1 = std::min( reqY1, entry.y1 );
+
+    if( ovX0 < ovX1 && ovY0 < ovY1 )
+    {
+      entry.scratchBuf.resize( static_cast<size_t>( reqW ) * static_cast<size_t>( reqH ) );
+      const int leftW  = ovX0 - reqX0;
+      const int ovW    = ovX1 - ovX0;
+      const int rightW = reqX1 - ovX1;
+
+      for( int py = reqY0; py < reqY1; ++py )
+      {
+        Pel*       dstRow = entry.scratchBuf.data() + static_cast<ptrdiff_t>( py - reqY0 ) * reqW;
+        const Pel* srcRow = refCuBuf.buf + static_cast<ptrdiff_t>( py - cuY ) * refCuBuf.stride + static_cast<ptrdiff_t>( reqX0 - cuX );
+
+        if( py < ovY0 || py >= ovY1 )
+        {
+          std::memcpy( dstRow, srcRow, static_cast<size_t>( reqW ) * sizeof( Pel ) );
+        }
+        else
+        {
+          if( leftW > 0 )
+          {
+            std::memcpy( dstRow, srcRow, static_cast<size_t>( leftW ) * sizeof( Pel ) );
+          }
+          const Pel* cachedRow = entry.buf.data() + static_cast<ptrdiff_t>( py - entry.y0 ) * entry.stride + ( ovX0 - entry.x0 );
+          std::memcpy( dstRow + leftW, cachedRow, static_cast<size_t>( ovW ) * sizeof( Pel ) );
+          if( rightW > 0 )
+          {
+            std::memcpy( dstRow + leftW + ovW, srcRow + leftW + ovW, static_cast<size_t>( rightW ) * sizeof( Pel ) );
+          }
+        }
+      }
+
+      entry.buf.swap( entry.scratchBuf );
+      entry.x0     = reqX0;
+      entry.y0     = reqY0;
+      entry.x1     = reqX1;
+      entry.y1     = reqY1;
+      entry.stride = reqW;
+
+      const ptrdiff_t originOff = static_cast<ptrdiff_t>( cuY - entry.y0 ) * entry.stride + static_cast<ptrdiff_t>( cuX - entry.x0 );
+      outRefY   = xOffsetPelPtr( entry.buf.data(), originOff );
+      outStride = entry.stride;
+      return;
+    }
+  }
+
+  // 3. Full miss -> copy entire search area from refPic
+  entry.buf.resize( static_cast<size_t>( reqW ) * static_cast<size_t>( reqH ) );
+  for( int y = 0; y < reqH; ++y )
+  {
+    const Pel* srcRow = refCuBuf.buf + static_cast<ptrdiff_t>( reqY0 + y - cuY ) * refCuBuf.stride + static_cast<ptrdiff_t>( reqX0 - cuX );
+    std::memcpy( entry.buf.data() + static_cast<ptrdiff_t>( y ) * reqW, srcRow, static_cast<size_t>( reqW ) * sizeof( Pel ) );
+  }
+
+  entry.refPic    = refPic;
+  entry.poc       = allowCache ? refPic->poc : -1;
+  entry.srcOrigin = srcOrigin;
+  entry.srcStride = refCuBuf.stride;
+  entry.x0        = reqX0;
+  entry.y0        = reqY0;
+  entry.x1        = reqX1;
+  entry.y1        = reqY1;
+  entry.stride    = reqW;
+
+  const ptrdiff_t originOff = static_cast<ptrdiff_t>( cuY - entry.y0 ) * entry.stride + static_cast<ptrdiff_t>( cuX - entry.x0 );
+  outRefY   = xOffsetPelPtr( entry.buf.data(), originOff );
+  outStride = entry.stride;
+}
+
+void InterSearch::xPrepareRefCandidateBlock( const Picture* refPic,
+                                             const CPelBuf& refCuBuf,
+                                             int            cuX,
+                                             int            cuY,
+                                             int            cuW,
+                                             int            cuH,
+                                             int            mvX,
+                                             int            mvY,
+                                             bool           allowCache,
+                                             const Pel*&    outRefY,
+                                             ptrdiff_t&     outStride )
+{
+  const int reqX0 = cuX + mvX;
+  const int reqY0 = cuY + mvY;
+  const int reqX1 = reqX0 + cuW;
+  const int reqY1 = reqY0 + cuH;
+
+  // Check if this candidate block is already covered by m_refAreaCache (0 copies)
+  if( allowCache )
+  {
+    auto it = m_refAreaCache.find( refPic );
+    if( it != m_refAreaCache.end() )
+    {
+      const RefAreaCacheEntry& entry     = it->second;
+      const Pel*               srcOrigin = refCuBuf.buf - static_cast<ptrdiff_t>( cuY ) * refCuBuf.stride - cuX;
+      if( entry.refPic == refPic && entry.poc == refPic->poc && entry.srcOrigin == srcOrigin && entry.srcStride == refCuBuf.stride &&
+          !entry.buf.empty() && reqX0 >= entry.x0 && reqY0 >= entry.y0 && reqX1 <= entry.x1 && reqY1 <= entry.y1 )
+      {
+        const ptrdiff_t originOff = static_cast<ptrdiff_t>( cuY - entry.y0 ) * entry.stride + static_cast<ptrdiff_t>( cuX - entry.x0 );
+        outRefY   = xOffsetPelPtr( entry.buf.data(), originOff );
+        outStride = entry.stride;
+        return;
+      }
+    }
+  }
+
+  // Otherwise copy just this cuW x cuH candidate block without disturbing m_refAreaCache
+  m_mvpCandCopyBuf.resize( static_cast<size_t>( cuW ) * static_cast<size_t>( cuH ) );
+  for( int y = 0; y < cuH; ++y )
+  {
+    const Pel* srcRow = refCuBuf.buf + static_cast<ptrdiff_t>( mvY + y ) * refCuBuf.stride + mvX;
+    std::memcpy( m_mvpCandCopyBuf.data() + static_cast<ptrdiff_t>( y ) * cuW, srcRow, static_cast<size_t>( cuW ) * sizeof( Pel ) );
+  }
+
+  const ptrdiff_t originOff = -static_cast<ptrdiff_t>( mvY ) * cuW - static_cast<ptrdiff_t>( mvX );
+  outRefY   = xOffsetPelPtr( m_mvpCandCopyBuf.data(), originOff );
+  outStride = cuW;
+}
+#endif
 
 } // namespace vvenc
 

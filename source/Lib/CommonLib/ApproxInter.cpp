@@ -185,6 +185,7 @@ void ApproxInter::PrintMacrosStates() {
   //ApproxInter::PrintMacroState("APPROX_FME_QP_ORIG",                        APPROX_FME_QP_ORIG);
 
   ApproxInter::PrintMacroState("PRINT_COST",                                  PRINT_COST);
+  ApproxInter::PrintMacroState("TEMP_BUFFER_COPY",                            TEMP_BUFFER_COPY);
 
   std::cout << std::endl;
 }

@@ -624,9 +624,109 @@ private:
   void  xIBCSearchMVCandUpdate        ( Distortion  uiSad, int x, int y, Distortion* uiSadBestCand, Mv* cMVCand);
   int   xIBCSearchMVChromaRefine      ( CodingUnit& cu, int iRoiWidth, int iRoiHeight, int cuPelX, int cuPelY, Distortion* uiSadBestCand, Mv* cMVCand);
   void  xIntraPatternSearchIBC        ( CodingUnit& pu, TZSearchStruct& cStruct, Mv& rcMv, Distortion& ruiCost, Mv* cMvSrchRngLT, Mv* cMvSrchRngRB, Mv* pcMvPred);
+
+#if TEMP_BUFFER_COPY
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <unordered_map>
+#include <vector>
+
+private:
+  struct ScopedTZSearchBuffers
+  {
+    TZSearchStruct& s;
+    const CPelBuf*  origPatternKey;
+    const Pel*      origRefY;
+    decltype( TZSearchStruct::iRefStride ) origRefStride;
+
+    explicit ScopedTZSearchBuffers( TZSearchStruct& st )
+      : s( st )
+      , origPatternKey( st.pcPatternKey )
+      , origRefY( st.piRefY )
+      , origRefStride( st.iRefStride )
+    {}
+
+    ~ScopedTZSearchBuffers()
+    {
+      s.pcPatternKey = origPatternKey;
+      s.piRefY       = origRefY;
+      s.iRefStride   = origRefStride;
+    }
+  };
+
+  struct PatternCopyCache
+  {
+    bool             valid     = false;
+    int              poc       = -1;
+    const Pel*       srcPtr    = nullptr;
+    ptrdiff_t        srcStride = 0;
+    int              x0        = 0;
+    int              y0        = 0;
+    int              width     = 0;
+    int              height    = 0;
+    ptrdiff_t        stride    = 0;
+    std::vector<Pel> buf;
+    std::vector<Pel> scratchBuf;
+  };
+
+  struct RefAreaCacheEntry
+  {
+    const Picture*   refPic    = nullptr;
+    int              poc       = -1;
+    const Pel*       srcOrigin = nullptr;
+    ptrdiff_t        srcStride = 0;
+    int              x0        = 0;
+    int              y0        = 0;
+    int              x1        = 0; // exclusive
+    int              y1        = 0; // exclusive
+    ptrdiff_t        stride    = 0;
+    std::vector<Pel> buf;
+    std::vector<Pel> scratchBuf;
+  };
+
+  PatternCopyCache                                     m_patternCache;
+  std::vector<Pel>                                     m_biPatternCopyBuf;
+  std::unordered_map<const Picture*, RefAreaCacheEntry> m_refAreaCache;
+  std::vector<Pel>                                     m_mvpCandCopyBuf;
+
+  static inline const Pel* xOffsetPelPtr( const Pel* base, ptrdiff_t elemOffset )
+  {
+    return reinterpret_cast<const Pel*>(
+      reinterpret_cast<uintptr_t>( base ) +
+      static_cast<uintptr_t>( elemOffset * static_cast<ptrdiff_t>( sizeof( Pel ) ) )
+    );
+  }
+
+  CPelBuf xPreparePatternCopy( const CPelBuf& srcPattern, int cuX, int cuY, int poc, bool isBi );
+
+  void xPrepareRefSearchArea( const Picture*     refPic,
+                              const CPelBuf&     refCuBuf,
+                              int                cuX,
+                              int                cuY,
+                              int                cuW,
+                              int                cuH,
+                              const SearchRange& sr,
+                              bool               allowCache,
+                              const Pel*&        outRefY,
+                              ptrdiff_t&         outStride );
+
+  void xPrepareRefCandidateBlock( const Picture* refPic,
+                                  const CPelBuf& refCuBuf,
+                                  int            cuX,
+                                  int            cuY,
+                                  int            cuW,
+                                  int            cuH,
+                                  int            mvX,
+                                  int            mvY,
+                                  bool           allowCache,
+                                  const Pel*&    outRefY,
+                                  ptrdiff_t&     outStride );
+
+#endif
+
 };// END CLASS DEFINITION EncSearch
 
 } // namespace vvenc
 
 //! \}
-

@@ -60,6 +60,8 @@
 
   #define APPROX_LOG                                  false
 
+  #define TEMP_BUFFER_COPY                            true
+
   /*#define APPROX_FME_HP_RECO              true
   #define APPROX_FME_HP_ORIG              true
   #define APPROX_FME_QP_RECO              true
