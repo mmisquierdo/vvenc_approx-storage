@@ -52,11 +52,11 @@
 
   #define INSTRUMENT_METRICS                          false
 
-  #define CAPTURED_METRIC_INSTRUMENTATION             true
+  #define CAPTURED_METRIC_INSTRUMENTATION             false
 
   #define PRINT_HAD2HAD_COMPARISON                    false
 
-  #define INSTRUMENT_HAD2SAD                          true
+  #define INSTRUMENT_HAD2SAD                          false
 
   #define APPROX_LOG                                  false
 

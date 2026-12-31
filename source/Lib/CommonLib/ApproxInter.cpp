@@ -77,7 +77,7 @@ void ApproxInter::InstrumentIfMarked(void * const address, const int64_t bufferI
 
   if (it != ApproxInter::allocatedBuffers.cend()) {
     //std::cout << "1, Initial Address: " << it->m_initialAddress << ", End Address: " << it->m_endAddress << ", Buffer ID: " << bufferId << ", Configuration ID: " << configurationId << ", Data Size (Bytes): " << dataSizeInBytes << std::endl;
-    ApproxSS::add_approx(it->m_initialAddress, it->m_endAddress, bufferId, configurationId, dataSizeInBytes, configurationId == ApproxInter::ConfigurationId::PRECISE_KNOB);
+    ApproxSS::add_approx(it->m_initialAddress, it->m_endAddress, bufferId, configurationId, dataSizeInBytes, (configurationId == ApproxInter::ConfigurationId::PRECISE_KNOB) ? ApproxSS::BufferMode::Precise : ApproxSS::BufferMode::Active);
   } else {
     std::cout << "ApproxInter WARNING: buffer not marked for add_approx." << std::endl;
   }
@@ -92,7 +92,7 @@ void ApproxInter::InstrumentIfMarked(void * const address, const int64_t bufferI
 
   if (it != ApproxInter::allocatedBuffers.cend()) {
     //std::cout << "2, Initial Address: " << it->m_initialAddress << ", End Address: " << it->m_endAddress << ", Buffer ID: " << ApproxInter::offsetApproxId(bufferIdPrefix, it->m_bufferId) << ", Configuration ID: " << configurationId << ", Data Size (Bytes): " << it->m_dataSizeInBytes << std::endl;
-    ApproxSS::add_approx(it->m_initialAddress, it->m_endAddress, ApproxInter::offsetApproxId(bufferIdPrefix, it->m_bufferId), configurationId, it->m_dataSizeInBytes, configurationId == ApproxInter::ConfigurationId::PRECISE_KNOB);
+    ApproxSS::add_approx(it->m_initialAddress, it->m_endAddress, ApproxInter::offsetApproxId(bufferIdPrefix, it->m_bufferId), configurationId, it->m_dataSizeInBytes, (configurationId == ApproxInter::ConfigurationId::PRECISE_KNOB) ? ApproxSS::BufferMode::Precise : ApproxSS::BufferMode::Active);
   } else {
     std::cout << "ApproxInter WARNING: buffer not marked for add_approx." << std::endl;
   }
@@ -139,7 +139,12 @@ void ApproxInter::PrintMacrosStates() {
   ApproxInter::PrintMacroState("MATHEUS_INSTRUMENTATION",                     MATHEUS_INSTRUMENTATION);
   ApproxInter::PrintMacroState("FELIPE_INSTRUMENTATION",                      FELIPE_INSTRUMENTATION);
 
+  ApproxInter::PrintMacroState("MATHEUS_SKIP_FRACTIONAL_MOTION_ESTIMATION",   MATHEUS_SKIP_FRACTIONAL_MOTION_ESTIMATION);
+  std::cout << "\tMATHEUS_xPatternSearchIntRefine_ITERATED_POS: " << MATHEUS_xPatternSearchIntRefine_ITERATED_POS << std::endl;
+
   ApproxInter::PrintMacroState("APPROX_RECO_BUFFER_INTER",                    APPROX_RECO_BUFFER_INTER);
+  ApproxInter::PrintMacroState("APPROX_ORIG_BUFFER_INTER",                    APPROX_ORIG_BUFFER_INTER);
+
   //ApproxInter::PrintMacroState("APPROX_RECO_BUFFER_INTER_MVP",              APPROX_RECO_BUFFER_INTER_MVP);
   //ApproxInter::PrintMacroState("APPROX_RECO_BUFFER_INTER_PATTERN",          APPROX_RECO_BUFFER_INTER_PATTERN);
   ApproxInter::PrintMacroState("APPROX_RECO_BUFFER_INTER_MVP_AND_PATTERN",    APPROX_RECO_BUFFER_INTER_MVP_AND_PATTERN);
@@ -147,24 +152,37 @@ void ApproxInter::PrintMacrosStates() {
   ApproxInter::PrintMacroState("APPROX_RECO_BUFFER_INTER_FAST",               APPROX_RECO_BUFFER_INTER_FAST);
   ApproxInter::PrintMacroState("APPROX_RECO_BUFFER_INTER_REFINEMENT",         APPROX_RECO_BUFFER_INTER_REFINEMENT);
   ApproxInter::PrintMacroState("APPROX_RECO_BUFFER_INTER_FRACTIONAL_WHOLE",   APPROX_RECO_BUFFER_INTER_FRACTIONAL_WHOLE);
-  ApproxInter::PrintMacroState("APPROX_RECO_BUFFER_INTER_AFFINE",             APPROX_RECO_BUFFER_INTER_AFFINE);
 
   ApproxInter::PrintMacroState("APPROX_ORIG_BUFFER_INTER_IME",                APPROX_ORIG_BUFFER_INTER_IME);
   ApproxInter::PrintMacroState("APPROX_ORIG_BUFFER_INTER_REFINEMENT",         APPROX_ORIG_BUFFER_INTER_REFINEMENT);
   ApproxInter::PrintMacroState("APPROX_ORIG_BUFFER_INTER_FRACTIONAL_WHOLE",   APPROX_ORIG_BUFFER_INTER_FRACTIONAL_WHOLE);
-  
-  ApproxInter::PrintMacroState("APPROX_ORIG_BUFFER_INTER",                    APPROX_ORIG_BUFFER_INTER);
+
+  ApproxInter::PrintMacroState("APPROX_RECO_BUFFER_INTER_AFFINE",             APPROX_RECO_BUFFER_INTER_AFFINE);
   ApproxInter::PrintMacroState("APPROX_ORIG_BUFFER_INTER_AFFINE",             APPROX_ORIG_BUFFER_INTER_AFFINE);
+
   ApproxInter::PrintMacroState("APPROX_FILT_BUFFER_V1",                       APPROX_FILT_BUFFER_V1);
   ApproxInter::PrintMacroState("APPROX_FILT_BUFFER_V2",                       APPROX_FILT_BUFFER_V2);
   ApproxInter::PrintMacroState("APPROX_PRED_BUFFER",                          APPROX_PRED_BUFFER);
 
   ApproxInter::PrintMacroState("APPROX_FME_BEST_MV_COST_RECALC",              APPROX_FME_BEST_MV_COST_RECALC);
+  ApproxInter::PrintMacroState("APPROX_FME_RECO",                             APPROX_FME_RECO);
+  ApproxInter::PrintMacroState("APPROX_FME_ORIG",                             APPROX_FME_ORIG);
+  ApproxInter::PrintMacroState("APPROX_FME_FILT",                             APPROX_FME_FILT);
 
   ApproxInter::PrintMacroState("COST_CAPTURE",                                COST_CAPTURE);
+  ApproxInter::PrintMacroState("LONG_DOUBLELOG",                              LONG_DOUBLELOG);
+  ApproxInter::PrintMacroState("COST_DOUBLELOG",                              COST_DOUBLELOG);
 
-  ApproxInter::PrintMacroState("MATHEUS_SKIP_FRACTIONAL_MOTION_ESTIMATION",   MATHEUS_SKIP_FRACTIONAL_MOTION_ESTIMATION);
-  std::cout << "\tMATHEUS_xPatternSearchIntRefine_ITERATED_POS" << ": " << MATHEUS_xPatternSearchIntRefine_ITERATED_POS << std::endl;
+  ApproxInter::PrintMacroState("INSTRUMENT_METRICS",                          INSTRUMENT_METRICS);
+  ApproxInter::PrintMacroState("CAPTURED_METRIC_INSTRUMENTATION",             CAPTURED_METRIC_INSTRUMENTATION);
+  ApproxInter::PrintMacroState("PRINT_HAD2HAD_COMPARISON",                    PRINT_HAD2HAD_COMPARISON);
+  ApproxInter::PrintMacroState("INSTRUMENT_HAD2SAD",                          INSTRUMENT_HAD2SAD);
+  ApproxInter::PrintMacroState("APPROX_LOG",                                  APPROX_LOG);
+
+  //ApproxInter::PrintMacroState("APPROX_FME_HP_RECO",                        APPROX_FME_HP_RECO);
+  //ApproxInter::PrintMacroState("APPROX_FME_HP_ORIG",                        APPROX_FME_HP_ORIG);
+  //ApproxInter::PrintMacroState("APPROX_FME_QP_RECO",                        APPROX_FME_QP_RECO);
+  //ApproxInter::PrintMacroState("APPROX_FME_QP_ORIG",                        APPROX_FME_QP_ORIG);
 
   ApproxInter::PrintMacroState("PRINT_COST",                                  PRINT_COST);
 
